@@ -1,0 +1,605 @@
+/**
+ * liquidityGuard.js
+ * Unified Bybit V5 Market Scanner, Microstructure Analyzer, & Dynamic Position Sizer
+ * Requires Node.js v18+ (built-in fetch & crypto)
+ */
+
+const crypto = require('crypto');
+
+// Load external config if available, otherwise fall back to safe defaults
+let userConfig = {};
+try {
+  userConfig = require('../config');
+} catch (_) {
+  // config.js not found; using built-in defaults below
+}
+
+function getHttpTimeoutMs() {
+  const configured = Number(
+    process.env.BYBIT_HTTP_TIMEOUT_MS ??
+      userConfig.BYBIT_HTTP_TIMEOUT_MS ??
+      userConfig.BYBIT_REST_TIMEOUT_MS ??
+      10000
+  );
+  return Number.isFinite(configured) && configured >= 1000 ? configured : 10000;
+}
+
+function getAccountEquityCacheTtlMs() {
+  const configured = Number(
+    process.env.ACCOUNT_EQUITY_CACHE_TTL_MS ??
+      userConfig.ACCOUNT_EQUITY_CACHE_TTL_MS ??
+      3000
+  );
+  return Number.isFinite(configured) && configured >= 0 ? configured : 3000;
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = getHttpTimeoutMs()) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+
+  try {
+    return await fetch(url, {
+      ...options,
+      signal: controller.signal
+    });
+  } catch (error) {
+    if (error?.name === 'AbortError') {
+      throw new Error(`HTTP request timed out after ${timeoutMs}ms: ${url}`);
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function resolveBybitBaseUrl(cfg = userConfig) {
+  const explicitOrderBase = String(
+    process.env.BYBIT_ORDER_BASE || cfg.BYBIT_ORDER_BASE || ''
+  ).trim();
+
+  if (explicitOrderBase) {
+    return explicitOrderBase.replace(/\/+$/, '');
+  }
+
+  const rawMainnet =
+    process.env.MAINNET !== undefined ? process.env.MAINNET : cfg.MAINNET;
+  const rawTestnet =
+    process.env.BYBIT_USE_TESTNET !== undefined
+      ? process.env.BYBIT_USE_TESTNET
+      : cfg.BYBIT_USE_TESTNET;
+
+  const mainnetDisabled =
+    rawMainnet === false ||
+    String(rawMainnet ?? 'true').trim().toLowerCase() === 'false' ||
+    String(rawMainnet ?? 'true').trim() === '0';
+
+  const testnetExplicit =
+    rawTestnet === true ||
+    String(rawTestnet || '').trim().toLowerCase() === 'true' ||
+    String(rawTestnet || '').trim() === '1';
+
+  const useTestnet = mainnetDisabled || testnetExplicit;
+
+  if (useTestnet) {
+    return 'https://api-testnet.bybit.com';
+  }
+
+  const fallbackMainnetUrl = String(
+    process.env.BYBIT_API_URL ||
+      cfg.BYBIT_API_URL ||
+      process.env.BYBIT_REST_BASE ||
+      cfg.BYBIT_REST_BASE ||
+      'https://api.bybit.com'
+  ).trim();
+
+  return fallbackMainnetUrl.replace(/\/+$/, '');
+}
+
+function resolveBybitNetwork(cfg = userConfig) {
+  const baseUrl = resolveBybitBaseUrl(cfg);
+  const isTestnet = /testnet/i.test(baseUrl);
+  return {
+    baseUrl,
+    network: isTestnet ? 'testnet' : 'mainnet',
+    isMainnet: !isTestnet,
+    isTestnet
+  };
+}
+
+const resolvedEnv = resolveBybitNetwork(userConfig);
+
+const CONFIG = {
+  baseUrl: resolvedEnv.baseUrl,
+  network: resolvedEnv.network,
+  isMainnet: resolvedEnv.isMainnet,
+  apiKey: process.env.BYBIT_API_KEY || userConfig.BYBIT_API_KEY || '',
+  apiSecret:
+    process.env.BYBIT_API_SECRET || userConfig.BYBIT_API_SECRET || '',
+  fallbackEquityUsd: Number(
+    process.env.FALLBACK_ACCOUNT_EQUITY_USD ??
+      userConfig.FALLBACK_ACCOUNT_EQUITY_USD ??
+      userConfig.DEFAULT_ACCOUNT_EQUITY_USD ??
+      1000
+  ),
+  accountType: userConfig.accountType || 'UNIFIED',
+  category: userConfig.category || 'linear',
+
+  // Risk & Sizing Parameters
+  riskPercentage: Number(
+    userConfig.riskPercentage ?? userConfig.TARGET_POSITION_FRAC ?? 0.01
+  ), // 1% account risk per trade
+  stopLossPercentage: Number(
+    userConfig.stopLossPercentage ??
+      (Number.isFinite(Number(userConfig.DEFAULT_SL_PERCENT))
+        ? Number(userConfig.DEFAULT_SL_PERCENT) / 100
+        : 0.015)
+  ), // 1.5% stop loss
+  takeProfitPercentage: Number(
+    userConfig.takeProfitPercentage ??
+      (Number.isFinite(Number(userConfig.DEFAULT_TP_PERCENT))
+        ? Number(userConfig.DEFAULT_TP_PERCENT) / 100
+        : 0.1)
+  ), // take profit
+  maxNumberOfOpenTrades: Number(
+    userConfig.maxNumberOfOpenTrades ?? userConfig.MAX_OPEN_TRADES ?? 3
+  ),
+  minNotional: Number(userConfig.minNotional ?? 5.0), // Bybit linear minimum ($5 USDT)
+
+  // Liquidity & Microstructure Thresholds
+  maxAllowedSpreadPct: Number(
+    userConfig.MAX_ALLOWED_SPREAD_PCT ??
+      (userConfig.maxAllowedSpread ? userConfig.maxAllowedSpread * 100 : 0.12)
+  ), // 0.12% max spread
+  depthBandPct: Number(userConfig.depthBandPct ?? 0.005), // Measure order book within 0.5% of mid-price
+  maxDepthImpact: Number(userConfig.maxDepthImpact ?? 0.1), // Cap order at 10% of available book depth
+  scanIntervalMs: Number(userConfig.scanIntervalMs ?? 60000) // Auto-scan every 60 seconds when run directly
+};
+
+// Runtime state tracker & short-TTL equity cache
+let currentOpenTrades = 0;
+const equityCache = new Map();
+const equityInFlight = new Map();
+
+function setCurrentOpenTrades(value) {
+  currentOpenTrades = Number(value || 0);
+}
+
+function getCurrentOpenTrades() {
+  return currentOpenTrades;
+}
+
+function getActiveBaseUrl() {
+  return resolveBybitBaseUrl(userConfig);
+}
+
+function getEquityCacheKey(baseUrl, accountType, apiKey) {
+  const keyTag = apiKey
+    ? crypto.createHash('sha256').update(apiKey).digest('hex').slice(0, 12)
+    : 'fallback';
+  return `${baseUrl}:${accountType}:${keyTag}`;
+}
+
+function invalidateAccountEquityCache() {
+  equityCache.clear();
+}
+
+/**
+ * Generates HMAC SHA256 signature for Bybit V5 Private Endpoints
+ */
+function signRequest(timestamp, apiKey, secret, queryString) {
+  const signString = `${timestamp}${apiKey}5000${queryString}`;
+  return crypto.createHmac('sha256', secret).update(signString).digest('hex');
+}
+
+/**
+ * 1. Fetches live total equity and USDT balances from Bybit Unified Account,
+ * cached briefly (default 3s) with in-flight request deduplication.
+ * Falls back to configured fallbackEquityUsd when API keys are omitted.
+ */
+async function getAccountEquity(accountType = CONFIG.accountType, options = {}) {
+  const apiKey = process.env.BYBIT_API_KEY || userConfig.BYBIT_API_KEY || CONFIG.apiKey;
+  const apiSecret =
+    process.env.BYBIT_API_SECRET || userConfig.BYBIT_API_SECRET || CONFIG.apiSecret;
+  const baseUrl = getActiveBaseUrl();
+  const forceRefresh = options?.forceRefresh === true;
+  const ttlMs = getAccountEquityCacheTtlMs();
+  const cacheKey = getEquityCacheKey(baseUrl, accountType, apiKey && apiSecret ? apiKey : '');
+
+  if (!apiKey || !apiSecret) {
+    const fallbackEquity = Number(CONFIG.fallbackEquityUsd);
+    if (Number.isFinite(fallbackEquity) && fallbackEquity > 0) {
+      return {
+        totalEquityUsd: fallbackEquity,
+        walletBalanceUsd: fallbackEquity,
+        availableBalanceUsd: fallbackEquity,
+        source: 'fallback',
+        network: /testnet/i.test(baseUrl) ? 'testnet' : 'mainnet'
+      };
+    }
+
+    throw new Error(
+      'Missing BYBIT_API_KEY or BYBIT_API_SECRET environment variables.'
+    );
+  }
+
+  if (!forceRefresh && ttlMs > 0) {
+    const cached = equityCache.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      return cached.value;
+    }
+  }
+
+  if (!forceRefresh && equityInFlight.has(cacheKey)) {
+    return equityInFlight.get(cacheKey);
+  }
+
+  const fetchPromise = (async () => {
+    const timestamp = Date.now().toString();
+    const recvWindow = '5000';
+    const queryString = `accountType=${accountType}`;
+    const signature = signRequest(timestamp, apiKey, apiSecret, queryString);
+
+    const response = await fetchWithTimeout(
+      `${baseUrl}/v5/account/wallet-balance?${queryString}`,
+      {
+        method: 'GET',
+        headers: {
+          'X-BAPI-API-KEY': apiKey,
+          'X-BAPI-SIGN': signature,
+          'X-BAPI-TIMESTAMP': timestamp,
+          'X-BAPI-RECV-WINDOW': recvWindow,
+          'Content-Type': 'application/json'
+        }
+      }
+    );
+
+    if (!response.ok) {
+      throw new Error(`HTTP error fetching wallet balance: ${response.status}`);
+    }
+
+    const data = await response.json();
+    if (data.retCode !== 0) {
+      throw new Error(`Bybit Balance API Error (${data.retCode}): ${data.retMsg}`);
+    }
+
+    const accountInfo = data.result?.list?.[0];
+    if (!accountInfo) {
+      throw new Error(`No wallet data found for accountType: ${accountType}`);
+    }
+
+    const usdtCoin = accountInfo.coin?.find((c) => c.coin === 'USDT') || {};
+    const totalEquity = Number(accountInfo.totalEquity || usdtCoin.equity || 0);
+
+    const result = {
+      totalEquityUsd: totalEquity,
+      walletBalanceUsd: Number(usdtCoin.walletBalance || totalEquity),
+      availableBalanceUsd: Number(usdtCoin.availableToWithdraw || totalEquity),
+      source: 'bybit',
+      network: /testnet/i.test(baseUrl) ? 'testnet' : 'mainnet'
+    };
+
+    if (ttlMs > 0 && Number.isFinite(result.totalEquityUsd) && result.totalEquityUsd > 0) {
+      equityCache.set(cacheKey, {
+        value: result,
+        expiresAt: Date.now() + ttlMs
+      });
+    }
+
+    return result;
+  })();
+
+  equityInFlight.set(cacheKey, fetchPromise);
+
+  try {
+    return await fetchPromise;
+  } finally {
+    if (equityInFlight.get(cacheKey) === fetchPromise) {
+      equityInFlight.delete(cacheKey);
+    }
+  }
+}
+
+/**
+ * 2. Level-1 Quick Check (Used by the market-wide scanner)
+ * Uses a direct notional threshold in USD.
+ */
+function checkLiquidity(symbolInfo = {}, targetPositionUsd = 0) {
+  const volume24hUsd = Number(symbolInfo.volume24hUsd || 0);
+  const spreadPct = Number(symbolInfo.spreadPct);
+  const topOfBookDepthUsd = Number(symbolInfo.topOfBookDepthUsd || 0);
+
+  if (!Number.isFinite(targetPositionUsd) || targetPositionUsd <= 0) {
+    return { valid: false, reason: 'invalid_target_position' };
+  }
+
+  if (!Number.isFinite(spreadPct) || spreadPct < 0 || spreadPct > CONFIG.maxAllowedSpreadPct) {
+    return { valid: false, reason: 'spread_too_high' };
+  }
+
+  if (!Number.isFinite(volume24hUsd) || volume24hUsd < targetPositionUsd * 2) {
+    return { valid: false, reason: 'insufficient_24h_volume' };
+  }
+
+  if (!Number.isFinite(topOfBookDepthUsd) || topOfBookDepthUsd < targetPositionUsd) {
+    return { valid: false, reason: 'insufficient_top_depth' };
+  }
+
+  return { valid: true, reason: 'liquid' };
+}
+
+/**
+ * 3. Market-Wide Scanner: Fetches equity once and screens all USDT pairs
+ */
+async function scanLiquidSymbols(
+  category = CONFIG.category,
+  preFetchedEquityUsd = null
+) {
+  const baseUrl = getActiveBaseUrl();
+  const equityUsd =
+    preFetchedEquityUsd ?? (await getAccountEquity()).totalEquityUsd;
+
+  if (!Number.isFinite(equityUsd) || equityUsd <= 0) {
+    throw new Error(
+      'Account equity is $0 or invalid. Cannot calculate dynamic position sizing.'
+    );
+  }
+
+  if (
+    !Number.isFinite(CONFIG.riskPercentage) ||
+    CONFIG.riskPercentage <= 0 ||
+    !Number.isFinite(CONFIG.stopLossPercentage) ||
+    CONFIG.stopLossPercentage <= 0
+  ) {
+    throw new Error(
+      'Risk percentage and stop-loss percentage must be greater than zero.'
+    );
+  }
+
+  const riskAmountUsd = equityUsd * CONFIG.riskPercentage;
+  const targetPositionUsd = riskAmountUsd / CONFIG.stopLossPercentage;
+
+  const response = await fetchWithTimeout(
+    `${baseUrl}/v5/market/tickers?category=${encodeURIComponent(category)}`
+  );
+
+  if (!response.ok) {
+    throw new Error(`HTTP error fetching tickers: ${response.status}`);
+  }
+
+  const data = await response.json();
+  if (data.retCode !== 0) {
+    throw new Error(`Bybit Tickers API Error (${data.retCode}): ${data.retMsg}`);
+  }
+
+  const tickers = data.result?.list || [];
+  const liquidSymbols = [];
+
+  for (const ticker of tickers) {
+    if (!ticker.symbol?.endsWith('USDT')) continue;
+
+    const bidPrice = Number(ticker.bid1Price || 0);
+    const askPrice = Number(ticker.ask1Price || 0);
+    const bidSize = Number(ticker.bid1Size || 0);
+    const askSize = Number(ticker.ask1Size || 0);
+    const volume24hUsd = Number(ticker.turnover24h || 0);
+
+    if (bidPrice <= 0 || askPrice <= 0) continue;
+
+    const spreadPct = ((askPrice - bidPrice) / bidPrice) * 100;
+    const topOfBookDepthUsd = Math.min(
+      bidPrice * bidSize,
+      askPrice * askSize
+    );
+
+    const symbolInfo = {
+      symbol: ticker.symbol,
+      lastPrice: Number(ticker.lastPrice || askPrice),
+      volume24hUsd,
+      spreadPct,
+      topOfBookDepthUsd
+    };
+
+    const status = checkLiquidity(symbolInfo, targetPositionUsd);
+
+    if (status.valid) {
+      liquidSymbols.push({
+        ...symbolInfo,
+        targetPositionUsd: Number(targetPositionUsd.toFixed(2)),
+        ...status
+      });
+    }
+  }
+
+  liquidSymbols.sort((a, b) => b.volume24hUsd - a.volume24hUsd);
+
+  return {
+    accountEquityUsd: equityUsd,
+    rawTargetNotionalUsd: Number(targetPositionUsd.toFixed(2)),
+    liquidSymbols
+  };
+}
+
+/**
+ * 4. Deep 50-Level Order Book Analyzer (Used right before trade execution)
+ */
+async function analyzeOrderBook(
+  symbol,
+  side = 'Buy',
+  thresholdPct = CONFIG.depthBandPct
+) {
+  const baseUrl = getActiveBaseUrl();
+  const normalizedSide =
+    String(side || 'Buy').toLowerCase() === 'sell' ||
+    String(side || 'Buy').toLowerCase() === 'short'
+      ? 'Sell'
+      : 'Buy';
+
+  const endpoint = `/v5/market/orderbook?category=${encodeURIComponent(
+    CONFIG.category
+  )}&symbol=${encodeURIComponent(symbol)}&limit=50`;
+  const response = await fetchWithTimeout(`${baseUrl}${endpoint}`);
+
+  if (!response.ok) {
+    throw new Error(`HTTP error fetching orderbook: ${response.status}`);
+  }
+
+  const data = await response.json();
+  if (data.retCode !== 0) {
+    throw new Error(`Bybit Orderbook API Error (${data.retCode}): ${data.retMsg}`);
+  }
+
+  const bids = data.result?.b || [];
+  const asks = data.result?.a || [];
+
+  if (bids.length === 0 || asks.length === 0) {
+    throw new Error(`Empty order book returned for ${symbol}`);
+  }
+
+  const bestBid = parseFloat(bids[0][0]);
+  const bestAsk = parseFloat(asks[0][0]);
+  const midPrice = (bestBid + bestAsk) / 2;
+  const spreadPct = ((bestAsk - bestBid) / bestBid) * 100;
+
+  let targetDepthValueUsd = 0;
+
+  if (normalizedSide === 'Buy') {
+    for (const [priceStr, sizeStr] of asks) {
+      const price = parseFloat(priceStr);
+      const size = parseFloat(sizeStr);
+      if (price <= midPrice * (1 + thresholdPct)) {
+        targetDepthValueUsd += price * size;
+      } else {
+        break;
+      }
+    }
+  } else {
+    for (const [priceStr, sizeStr] of bids) {
+      const price = parseFloat(priceStr);
+      const size = parseFloat(sizeStr);
+      if (price >= midPrice * (1 - thresholdPct)) {
+        targetDepthValueUsd += price * size;
+      } else {
+        break;
+      }
+    }
+  }
+
+  return {
+    bestBid,
+    bestAsk,
+    midPrice,
+    spreadPct,
+    targetDepthValueUsd
+  };
+}
+
+/**
+ * 5. Core Pre-Trade Evaluator: Parallelizes Equity Scaling + 50-Level Depth Guards
+ */
+async function evaluateAndSizeTrade(symbol, side = 'Buy', options = {}) {
+  const activeOpenTrades =
+    options.currentOpenTrades !== undefined
+      ? Number(options.currentOpenTrades || 0)
+      : currentOpenTrades;
+
+  if (activeOpenTrades >= CONFIG.maxNumberOfOpenTrades) {
+    return {
+      execute: false,
+      reason: 'MAX_TRADES_REACHED',
+      details: `${activeOpenTrades}/${CONFIG.maxNumberOfOpenTrades} open trades`
+    };
+  }
+
+  const normalizedSide =
+    String(side || 'Buy').toLowerCase() === 'sell' ||
+    String(side || 'Buy').toLowerCase() === 'short'
+      ? 'Sell'
+      : 'Buy';
+
+  try {
+    // Run cached/deduplicated equity lookup and 50-level order-book fetch in parallel
+    const [{ totalEquityUsd, network }, book] = await Promise.all([
+      getAccountEquity(CONFIG.accountType, {
+        forceRefresh: options.forceRefreshEquity === true
+      }),
+      analyzeOrderBook(symbol, normalizedSide)
+    ]);
+
+    if (!Number.isFinite(totalEquityUsd) || totalEquityUsd <= 0) {
+      return {
+        execute: false,
+        reason: 'INVALID_ACCOUNT_EQUITY',
+        details: `equity=${totalEquityUsd}`
+      };
+    }
+
+    const riskAmountUsd = totalEquityUsd * CONFIG.riskPercentage;
+    const rawPositionNotional = riskAmountUsd / CONFIG.stopLossPercentage;
+
+    // Guard A: Spread Check
+    if (!Number.isFinite(book.spreadPct) || book.spreadPct < 0 || book.spreadPct > CONFIG.maxAllowedSpreadPct) {
+      return {
+        execute: false,
+        reason: 'EXCESSIVE_SPREAD',
+        spreadPct: Number.isFinite(book.spreadPct) ? Number(book.spreadPct.toFixed(4)) : null
+      };
+    }
+
+    // Guard B: Adaptive Order Book Impact Cap (prevents slippage on thin books)
+    const maxSafeNotional = book.targetDepthValueUsd * CONFIG.maxDepthImpact;
+    const finalPositionNotional = Math.min(rawPositionNotional, maxSafeNotional);
+
+    // Guard C: Bybit Minimum Notional Enforcement
+    if (!Number.isFinite(finalPositionNotional) || finalPositionNotional < CONFIG.minNotional) {
+      return {
+        execute: false,
+        reason: 'BELOW_MIN_NOTIONAL',
+        calculatedNotional: Number.isFinite(finalPositionNotional)
+          ? Number(finalPositionNotional.toFixed(2))
+          : 0,
+        minRequired: CONFIG.minNotional
+      };
+    }
+
+    const referencePrice =
+      normalizedSide === 'Buy' ? book.bestAsk : book.bestBid;
+
+    return {
+      execute: true,
+      symbol,
+      side: normalizedSide,
+      network,
+      accountEquityUsd: Number(totalEquityUsd.toFixed(2)),
+      notionalSizeUsd: Number(finalPositionNotional.toFixed(2)),
+      referencePrice,
+      estimatedQty:
+        referencePrice > 0 ? finalPositionNotional / referencePrice : 0,
+      scaledDownForDepth: finalPositionNotional < rawPositionNotional,
+      spreadPct: Number(book.spreadPct.toFixed(4)),
+      targetDepthValueUsd: Number(book.targetDepthValueUsd.toFixed(2)),
+      reason: 'OK'
+    };
+  } catch (error) {
+    console.error(`evaluateAndSizeTrade failed for ${symbol}:`, error.message);
+    return {
+      execute: false,
+      reason: 'EVALUATION_ERROR',
+      details: error.message
+    };
+  }
+}
+
+module.exports = {
+  CONFIG,
+  resolveBybitBaseUrl,
+  resolveBybitNetwork,
+  getAccountEquity,
+  invalidateAccountEquityCache,
+  checkLiquidity,
+  scanLiquidSymbols,
+  analyzeOrderBook,
+  evaluateAndSizeTrade,
+  setCurrentOpenTrades,
+  getCurrentOpenTrades
+};
